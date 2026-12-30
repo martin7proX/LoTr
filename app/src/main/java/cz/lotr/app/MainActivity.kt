@@ -6,8 +6,10 @@ import android.app.*
 import android.content.*
 import android.content.pm.PackageManager
 import android.location.Location
+import android.location.LocationListener
 import android.location.LocationManager
 import android.os.*
+import android.telephony.*
 import android.text.InputType
 import android.util.Log
 import android.widget.Button
@@ -48,7 +50,7 @@ class MainActivity : Activity() {
         }
 
         val btnSave = Button(this).apply {
-            text = "Uložit, povolit GPS a spustit"
+            text = "Uložit, povolit GPS/BTS a spustit"
             setOnClickListener {
                 val url = inputUrl.text.toString().trim().trimEnd('/')
                 val ua = inputUa.text.toString().trim()
@@ -65,7 +67,7 @@ class MainActivity : Activity() {
         }
 
         val info = TextView(this).apply {
-            text = "\nPo kliknutí povolte polohu (Vždy povolit) a v nastavení Androidu vypněte optimalizaci baterie pro tuto aplikaci."
+            text = "\nPo kliknutí povolte polohu (Vždy povolit), telefonní stav (pro BTS) a vypněte optimalizaci baterie."
             textSize = 13f
         }
 
@@ -86,7 +88,8 @@ class MainActivity : Activity() {
     private fun requestPermsAndStart() {
         val perms = mutableListOf(
             Manifest.permission.ACCESS_FINE_LOCATION,
-            Manifest.permission.ACCESS_COARSE_LOCATION
+            Manifest.permission.ACCESS_COARSE_LOCATION,
+            Manifest.permission.READ_PHONE_STATE
         )
         if (Build.VERSION.SDK_INT >= 33) {
             perms.add(Manifest.permission.POST_NOTIFICATIONS)
@@ -121,16 +124,17 @@ class LocationService : Service() {
     private val queue = mutableListOf<String>()
     private var lastQueuedLoc: Location? = null
     private var lastSentLoc: Location? = null
+    private var lastSentCell: String? = null
+    private var gotGoodGpsThisCycle = false
+    private var wakeLock: PowerManager.WakeLock? = null
 
-    private val tick = object : Runnable {
-        override fun run() {
-            checkGps()
-            handler.postDelayed(this, 60_000L)
-        }
+    override fun onCreate() {
+        super.onCreate()
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "LoTr::GpsWakeLock")
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        Log.d(tag, "LocationService spuštěna")
         val channelId = "sys_loc"
         val nm = getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(NotificationChannel(channelId, "Synchronizace", NotificationManager.IMPORTANCE_MIN))
@@ -140,35 +144,83 @@ class LocationService : Service() {
             .build()
         startForeground(1, notif)
 
-        handler.removeCallbacks(tick)
-        handler.post(tick)
+        scheduleNextAlarm()
+        checkLocationOrBts()
         return START_STICKY
     }
 
-    @SuppressLint("MissingPermission")
-    private fun checkGps() {
-        val lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
-        if (!lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
-            Log.w(tag, "GPS provider je v systému vypnutý")
-            return
-        }
-
-        Log.d(tag, "Žádám o GPS polohu...")
+    private fun scheduleNextAlarm() {
+        val am = getSystemService(Context.ALARM_SERVICE) as AlarmManager
+        val intent = Intent(this, LocationService::class.java)
+        val pi = PendingIntent.getForegroundService(
+            this, 0, intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val triggerAt = SystemClock.elapsedRealtime() + 60_000L
         try {
-            lm.requestSingleUpdate(LocationManager.GPS_PROVIDER, { loc ->
-                processLocation(loc)
-            }, Looper.getMainLooper())
-        } catch (e: Exception) {
-            Log.e(tag, "Chyba requestSingleUpdate: ${e.message}")
+            am.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
+        } catch (_: Exception) {
+            am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
         }
     }
 
-    private fun processLocation(loc: Location) {
-        Log.d(tag, String.format(Locale.US, "GPS fix: %.5f, %.5f (přesnost %.1f m)", loc.latitude, loc.longitude, loc.accuracy))
-        if (loc.accuracy > 50f) {
-            Log.d(tag, "Bod zahozen - nepřesnost > 50 m")
+    @SuppressLint("MissingPermission")
+    private fun checkLocationOrBts() {
+        wakeLock?.acquire(20_000L)
+        val lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
+        gotGoodGpsThisCycle = false
+
+        if (!lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
+            Log.d(tag, "GPS vypnutá -> zkouším BTS")
+            handleBtsFallback()
+            releaseWakeLock()
             return
         }
+
+        Log.d(tag, "Žádám o GPS polohu (timeout 15s)...")
+        val listener = object : LocationListener {
+            override fun onLocationChanged(loc: Location) {
+                lm.removeUpdates(this)
+                if (loc.accuracy <= 50f) {
+                    gotGoodGpsThisCycle = true
+                    processGpsLocation(loc)
+                } else {
+                    Log.d(tag, String.format(Locale.US, "GPS nepřesná (%.1f m > 50 m) -> zkouším BTS", loc.accuracy))
+                    handleBtsFallback()
+                }
+                releaseWakeLock()
+            }
+            @Deprecated("Deprecated in Java")
+            override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
+            override fun onProviderEnabled(provider: String) {}
+            override fun onProviderDisabled(provider: String) {}
+        }
+
+        try {
+            lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 0L, 0f, listener, Looper.getMainLooper())
+            handler.postDelayed({
+                if (!gotGoodGpsThisCycle) {
+                    lm.removeUpdates(listener)
+                    Log.d(tag, "GPS timeout 15s bez fixu -> zkouším BTS")
+                    handleBtsFallback()
+                    releaseWakeLock()
+                }
+            }, 15_000L)
+        } catch (e: Exception) {
+            Log.e(tag, "Chyba GPS: ${e.message}")
+            handleBtsFallback()
+            releaseWakeLock()
+        }
+    }
+
+    private fun releaseWakeLock() {
+        try {
+            if (wakeLock?.isHeld == true) wakeLock?.release()
+        } catch (_: Exception) {}
+    }
+
+    private fun processGpsLocation(loc: Location) {
+        Log.d(tag, String.format(Locale.US, "GPS fix: %.5f, %.5f (přesnost %.1f m)", loc.latitude, loc.longitude, loc.accuracy))
+        lastSentCell = null
 
         val prevQ = lastQueuedLoc
         val distQ = prevQ?.distanceTo(loc) ?: 999f
@@ -176,35 +228,101 @@ class LocationService : Service() {
             val ts = System.currentTimeMillis() / 1000L
             queue.add(String.format(Locale.US, "%.5f,%.5f,%d", loc.latitude, loc.longitude, ts))
             lastQueuedLoc = loc
-            Log.d(tag, "Přidáno do fronty (posun %.1f m, ve frontě %d bodů)".format(Locale.US, distQ, queue.size))
-        } else {
-            Log.d(tag, "Nepřidáno - posun jen %.1f m (< 20 m)".format(Locale.US, distQ))
+            Log.d(tag, "GPS přidáno do fronty (posun %.1f m, ve frontě %d bodů)".format(Locale.US, distQ, queue.size))
         }
 
         val prevS = lastSentLoc
         val distS = prevS?.distanceTo(loc) ?: 999f
         if (queue.isNotEmpty() && (prevS == null || distS >= 200f)) {
-            val batch = queue.toList()
-            Log.d(tag, "Odesílám dávku %d bodů (posun od posledního odeslání %.1f m)...".format(Locale.US, batch.size, distS))
-            Thread {
-                if (sendBatch(batch)) {
-                    handler.post {
-                        queue.removeAll(batch)
-                        lastSentLoc = loc
+            flushQueue(loc, null)
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun handleBtsFallback() {
+        val tm = getSystemService(Context.TELEPHONY_SERVICE) as TelephonyManager
+        val cells = try { tm.allCellInfo } catch (e: Exception) {
+            Log.e(tag, "Chyba čtení BTS: ${e.message}")
+            return
+        } ?: return
+
+        var cellKey: String? = null
+        for (info in cells) {
+            if (!info.isRegistered) continue
+            when (info) {
+                is CellInfoLte -> {
+                    val id = info.cellIdentity
+                    if (id.ci != CellInfo.UNAVAILABLE && id.tac != CellInfo.UNAVAILABLE) {
+                        val mcc = id.mccString?.toIntOrNull() ?: 230
+                        val mnc = id.mncString?.toIntOrNull() ?: 1
+                        cellKey = "$mcc,$mnc,${id.tac},${id.ci}"
+                        break
                     }
                 }
-            }.start()
+                is CellInfoGsm -> {
+                    val id = info.cellIdentity
+                    if (id.cid != CellInfo.UNAVAILABLE && id.lac != CellInfo.UNAVAILABLE) {
+                        val mcc = id.mccString?.toIntOrNull() ?: 230
+                        val mnc = id.mncString?.toIntOrNull() ?: 1
+                        cellKey = "$mcc,$mnc,${id.lac},${id.cid}"
+                        break
+                    }
+                }
+                is CellInfoWcdma -> {
+                    val id = info.cellIdentity
+                    if (id.cid != CellInfo.UNAVAILABLE && id.lac != CellInfo.UNAVAILABLE) {
+                        val mcc = id.mccString?.toIntOrNull() ?: 230
+                        val mnc = id.mncString?.toIntOrNull() ?: 1
+                        cellKey = "$mcc,$mnc,${id.lac},${id.cid}"
+                        break
+                    }
+                }
+                is CellInfoNr -> {
+                    val id = info.cellIdentity as? CellIdentityNr ?: continue
+                    if (id.nci != CellInfo.UNAVAILABLE_LONG && id.tac != CellInfo.UNAVAILABLE) {
+                        val mcc = id.mccString?.toIntOrNull() ?: 230
+                        val mnc = id.mncString?.toIntOrNull() ?: 1
+                        cellKey = "$mcc,$mnc,${id.tac},${id.nci}"
+                        break
+                    }
+                }
+            }
         }
+
+        if (cellKey == null) {
+            Log.d(tag, "Žádná registrovaná BTS buňka nenalezena")
+            return
+        }
+
+        if (cellKey == lastSentCell) {
+            Log.d(tag, "BTS nezměněna ($cellKey) -> neodesílám")
+            return
+        }
+
+        val ts = System.currentTimeMillis() / 1000L
+        queue.add("$cellKey,$ts")
+        Log.d(tag, "Nová BTS buňka ($cellKey) -> odesílám dávku (${queue.size} položek)")
+        flushQueue(null, cellKey)
+    }
+
+    private fun flushQueue(gpsLoc: Location?, cellKey: String?) {
+        val batch = queue.toList()
+        Thread {
+            if (sendBatch(batch)) {
+                handler.post {
+                    queue.removeAll(batch)
+                    if (gpsLoc != null) lastSentLoc = gpsLoc
+                    if (cellKey != null) lastSentCell = cellKey
+                }
+            }
+        }.start()
     }
 
     private fun sendBatch(batch: List<String>): Boolean {
         val prefs = getSharedPreferences("lotr_prefs", Context.MODE_PRIVATE)
         val serverUrl = prefs.getString("server_url", "") ?: ""
         val userAgent = prefs.getString("user_agent", "") ?: ""
-        if (serverUrl.isEmpty() || userAgent.isEmpty()) {
-            Log.w(tag, "Chybí server_url nebo user_agent v nastavení")
-            return false
-        }
+        if (serverUrl.isEmpty() || userAgent.isEmpty()) return false
 
         return try {
             val payload = batch.joinToString(";")
@@ -218,10 +336,10 @@ class LocationService : Service() {
             }
             val code = conn.responseCode
             conn.disconnect()
-            Log.d(tag, "Odesláno na $fullUrl | UA=$userAgent | Odpověď serveru: HTTP $code")
+            Log.d(tag, "Odesláno: $fullUrl | HTTP $code")
             code == 204
         } catch (e: Exception) {
-            Log.e(tag, "Chyba při odesílání HTTP: ${e.message}")
+            Log.e(tag, "Chyba HTTP: ${e.message}")
             false
         }
     }
