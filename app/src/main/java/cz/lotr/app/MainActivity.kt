@@ -165,7 +165,7 @@ class LocationService : Service() {
 
     @SuppressLint("MissingPermission")
     private fun checkLocationOrBts() {
-        wakeLock?.acquire(20_000L)
+        wakeLock?.acquire(25_000L)
         val lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
         gotGoodGpsThisCycle = false
 
@@ -224,7 +224,15 @@ class LocationService : Service() {
         val prevS = lastSentLoc
         val distS = prevS?.distanceTo(loc) ?: 999f
         if (queue.isNotEmpty() && (prevS == null || distS >= 200f)) {
-            flushQueue(loc, null)
+            val batch = queue.toList()
+            Thread {
+                if (sendBatch(batch)) {
+                    handler.post {
+                        queue.removeAll(batch)
+                        lastSentLoc = loc
+                    }
+                }
+            }.start()
         }
     }
 
@@ -238,91 +246,90 @@ class LocationService : Service() {
                         processCellList(cellInfo)
                     }
                     override fun onError(errorCode: Int, detail: Throwable?) {
-                        Log.e(tag, "requestCellInfoUpdate chyba $errorCode, zkouším cache")
                         processCellList(tm.allCellInfo ?: emptyList())
                     }
                 })
                 return
-            } catch (e: Exception) {
-                Log.e(tag, "Výjimka requestCellInfoUpdate: ${e.message}")
-            }
+            } catch (_: Exception) {}
         }
         processCellList(tm.allCellInfo ?: emptyList())
     }
 
     private fun processCellList(cells: List<CellInfo>) {
-        Log.d(tag, "Nalezeno celkem ${cells.size} buněk v modemu")
-        val sorted = cells.sortedByDescending { it.isRegistered }
-
-        var cellKey: String? = null
-        for (info in sorted) {
-            when (info) {
-                is CellInfoLte -> {
-                    val id = info.cellIdentity
-                    if (id.ci != CellInfo.UNAVAILABLE && id.tac != CellInfo.UNAVAILABLE) {
-                        val mcc = id.mccString?.toIntOrNull() ?: 230
-                        val mnc = id.mncString?.toIntOrNull() ?: 1
-                        cellKey = "$mcc,$mnc,${id.tac},${id.ci}"
-                        break
-                    }
-                }
-                is CellInfoGsm -> {
-                    val id = info.cellIdentity
-                    if (id.cid != CellInfo.UNAVAILABLE && id.lac != CellInfo.UNAVAILABLE) {
-                        val mcc = id.mccString?.toIntOrNull() ?: 230
-                        val mnc = id.mncString?.toIntOrNull() ?: 1
-                        cellKey = "$mcc,$mnc,${id.lac},${id.cid}"
-                        break
-                    }
-                }
-                is CellInfoWcdma -> {
-                    val id = info.cellIdentity
-                    if (id.cid != CellInfo.UNAVAILABLE && id.lac != CellInfo.UNAVAILABLE) {
-                        val mcc = id.mccString?.toIntOrNull() ?: 230
-                        val mnc = id.mncString?.toIntOrNull() ?: 1
-                        cellKey = "$mcc,$mnc,${id.lac},${id.cid}"
-                        break
-                    }
-                }
-                is CellInfoNr -> {
-                    val id = info.cellIdentity as? CellIdentityNr ?: continue
-                    if (id.nci != CellInfo.UNAVAILABLE_LONG && id.tac != CellInfo.UNAVAILABLE) {
-                        val mcc = id.mccString?.toIntOrNull() ?: 230
-                        val mnc = id.mncString?.toIntOrNull() ?: 1
-                        cellKey = "$mcc,$mnc,${id.tac},${id.nci}"
-                        break
-                    }
-                }
+        // Sestaví unikátní seznam všech platných okolních buněk (registrované první)
+        val candidates = mutableListOf<String>()
+        for (info in cells.sortedByDescending { it.isRegistered }) {
+            val key = extractCellKey(info)
+            if (key != null && !candidates.contains(key)) {
+                candidates.add(key)
             }
         }
 
-        if (cellKey == null) {
-            Log.d(tag, "Žádná platná BTS buňka ani po aktualizaci")
-            return
-        }
+        Log.d(tag, "Nalezeno ${candidates.size} unikátních BTS buněk: $candidates")
+        if (candidates.isEmpty()) return
 
-        if (cellKey == lastSentCell) {
-            Log.d(tag, "BTS nezměněna ($cellKey) -> neodesílám")
+        // Pokud je nejsilnější buňka stejná jako naposledy úspěšně uložená, nic neposílá
+        if (candidates[0] == lastSentCell) {
+            Log.d(tag, "BTS nezměněna (${candidates[0]}) -> neodesílám")
             return
         }
 
         val ts = System.currentTimeMillis() / 1000L
-        queue.add("$cellKey,$ts")
-        Log.d(tag, "Nová BTS buňka ($cellKey) -> odesílám dávku (${queue.size} položek)")
-        flushQueue(null, cellKey)
-    }
-
-    private fun flushQueue(gpsLoc: Location?, cellKey: String?) {
-        val batch = queue.toList()
         Thread {
-            if (sendBatch(batch)) {
-                handler.post {
-                    queue.removeAll(batch)
-                    if (gpsLoc != null) lastSentLoc = gpsLoc
-                    if (cellKey != null) lastSentCell = cellKey
+            for (cellKey in candidates) {
+                val testBatch = queue.toMutableList().apply { add("$cellKey,$ts") }
+                Log.d(tag, "Zkouším odeslat BTS $cellKey...")
+                if (sendBatch(testBatch)) {
+                    handler.post {
+                        queue.clear()
+                        lastSentCell = cellKey
+                        Log.d(tag, "BTS $cellKey úspěšně přeložena a uložena (HTTP 204)")
+                    }
+                    return@Thread
+                } else {
+                    Log.d(tag, "BTS $cellKey server nezná (HTTP 404) -> zkouším další buňku")
                 }
             }
+            Log.w(tag, "Žádnou z ${candidates.size} BTS buněk server nedokázal přeložit")
         }.start()
+    }
+
+    private fun extractCellKey(info: CellInfo): String? {
+        return when (info) {
+            is CellInfoLte -> {
+                val id = info.cellIdentity
+                if (id.ci != CellInfo.UNAVAILABLE && id.tac != CellInfo.UNAVAILABLE) {
+                    val mcc = id.mccString?.toIntOrNull() ?: 230
+                    val mnc = id.mncString?.toIntOrNull() ?: 1
+                    "$mcc,$mnc,${id.tac},${id.ci}"
+                } else null
+            }
+            is CellInfoGsm -> {
+                val id = info.cellIdentity
+                if (id.cid != CellInfo.UNAVAILABLE && id.lac != CellInfo.UNAVAILABLE) {
+                    val mcc = id.mccString?.toIntOrNull() ?: 230
+                    val mnc = id.mncString?.toIntOrNull() ?: 1
+                    "$mcc,$mnc,${id.lac},${id.cid}"
+                } else null
+            }
+            is CellInfoWcdma -> {
+                val id = info.cellIdentity
+                if (id.cid != CellInfo.UNAVAILABLE && id.lac != CellInfo.UNAVAILABLE) {
+                    val mcc = id.mccString?.toIntOrNull() ?: 230
+                    val mnc = id.mncString?.toIntOrNull() ?: 1
+                    "$mcc,$mnc,${id.lac},${id.cid}"
+                } else null
+            }
+            is CellInfoNr -> {
+                val id = info.cellIdentity as? CellIdentityNr ?: return null
+                if (id.nci != CellInfo.UNAVAILABLE_LONG && id.tac != CellInfo.UNAVAILABLE) {
+                    val mcc = id.mccString?.toIntOrNull() ?: 230
+                    val mnc = id.mncString?.toIntOrNull() ?: 1
+                    "$mcc,$mnc,${id.tac},${id.nci}"
+                } else null
+            }
+            else -> null
+        }
     }
 
     private fun sendBatch(batch: List<String>): Boolean {
