@@ -8,6 +8,7 @@ import android.content.pm.PackageManager
 import android.location.Location
 import android.location.LocationManager
 import android.os.*
+import android.text.InputType
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
@@ -31,6 +32,8 @@ class MainActivity : Activity() {
         val lblUrl = TextView(this).apply { text = "Doména (včetně https://):" }
         val inputUrl = EditText(this).apply {
             hint = "https://" + "vasedomena.cz"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            isFocusableInTouchMode = true
             setText(prefs.getString("server_url", ""))
         }
 
@@ -40,6 +43,8 @@ class MainActivity : Activity() {
         }
         val inputUa = EditText(this).apply {
             hint = "LoTr1"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            isFocusableInTouchMode = true
             setText(prefs.getString("user_agent", ""))
         }
 
@@ -72,6 +77,8 @@ class MainActivity : Activity() {
         layout.addView(btnSave)
         layout.addView(info)
         setContentView(layout)
+
+        inputUrl.requestFocus()
 
         if (prefs.getString("server_url", "")!!.isNotEmpty() &&
             checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED) {
