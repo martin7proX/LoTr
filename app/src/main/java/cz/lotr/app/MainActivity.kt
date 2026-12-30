@@ -226,7 +226,7 @@ class LocationService : Service() {
         if (queue.isNotEmpty() && (prevS == null || distS >= 200f)) {
             val batch = queue.toList()
             Thread {
-                if (sendBatch(batch)) {
+                if (sendBatch(batch) == 204) {
                     handler.post {
                         queue.removeAll(batch)
                         lastSentLoc = loc
@@ -256,7 +256,6 @@ class LocationService : Service() {
     }
 
     private fun processCellList(cells: List<CellInfo>) {
-        // Sestaví unikátní seznam všech platných okolních buněk (registrované první)
         val candidates = mutableListOf<String>()
         for (info in cells.sortedByDescending { it.isRegistered }) {
             val key = extractCellKey(info)
@@ -268,7 +267,6 @@ class LocationService : Service() {
         Log.d(tag, "Nalezeno ${candidates.size} unikátních BTS buněk: $candidates")
         if (candidates.isEmpty()) return
 
-        // Pokud je nejsilnější buňka stejná jako naposledy úspěšně uložená, nic neposílá
         if (candidates[0] == lastSentCell) {
             Log.d(tag, "BTS nezměněna (${candidates[0]}) -> neodesílám")
             return
@@ -279,18 +277,25 @@ class LocationService : Service() {
             for (cellKey in candidates) {
                 val testBatch = queue.toMutableList().apply { add("$cellKey,$ts") }
                 Log.d(tag, "Zkouším odeslat BTS $cellKey...")
-                if (sendBatch(testBatch)) {
+                val code = sendBatch(testBatch)
+                if (code == 204) {
                     handler.post {
                         queue.clear()
-                        lastSentCell = cellKey
+                        lastSentCell = candidates[0]
                         Log.d(tag, "BTS $cellKey úspěšně přeložena a uložena (HTTP 204)")
                     }
                     return@Thread
+                } else if (code == 503 || code <= 0) {
+                    Log.e(tag, "Chyba serveru/tokenu (HTTP $code) -> přerušuji zkoušení dalších buněk")
+                    return@Thread
                 } else {
-                    Log.d(tag, "BTS $cellKey server nezná (HTTP 404) -> zkouším další buňku")
+                    Log.d(tag, "BTS $cellKey server nezná (HTTP $code) -> zkouším další buňku")
                 }
             }
-            Log.w(tag, "Žádnou z ${candidates.size} BTS buněk server nedokázal přeložit")
+            handler.post {
+                lastSentCell = candidates[0]
+                Log.w(tag, "Žádnou z ${candidates.size} BTS buněk server nepřeložil -> čekám na změnu buňky")
+            }
         }.start()
     }
 
@@ -332,11 +337,11 @@ class LocationService : Service() {
         }
     }
 
-    private fun sendBatch(batch: List<String>): Boolean {
+    private fun sendBatch(batch: List<String>): Int {
         val prefs = getSharedPreferences("lotr_prefs", Context.MODE_PRIVATE)
         val serverUrl = prefs.getString("server_url", "") ?: ""
         val userAgent = prefs.getString("user_agent", "") ?: ""
-        if (serverUrl.isEmpty() || userAgent.isEmpty()) return false
+        if (serverUrl.isEmpty() || userAgent.isEmpty()) return -1
 
         return try {
             val payload = batch.joinToString(";")
@@ -351,10 +356,10 @@ class LocationService : Service() {
             val code = conn.responseCode
             conn.disconnect()
             Log.d(tag, "Odesláno: $fullUrl | HTTP $code")
-            code == 204
+            code
         } catch (e: Exception) {
             Log.e(tag, "Chyba HTTP: ${e.message}")
-            false
+            -1
         }
     }
 
