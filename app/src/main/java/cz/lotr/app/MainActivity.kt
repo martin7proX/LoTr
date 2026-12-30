@@ -172,7 +172,6 @@ class LocationService : Service() {
         if (!lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
             Log.d(tag, "GPS vypnutá -> zkouším BTS")
             handleBtsFallback()
-            releaseWakeLock()
             return
         }
 
@@ -187,7 +186,6 @@ class LocationService : Service() {
                     Log.d(tag, String.format(Locale.US, "GPS nepřesná (%.1f m > 50 m) -> zkouším BTS", loc.accuracy))
                     handleBtsFallback()
                 }
-                releaseWakeLock()
             }
             @Deprecated("Deprecated in Java")
             override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
@@ -202,20 +200,12 @@ class LocationService : Service() {
                     lm.removeUpdates(listener)
                     Log.d(tag, "GPS timeout 15s bez fixu -> zkouším BTS")
                     handleBtsFallback()
-                    releaseWakeLock()
                 }
             }, 15_000L)
         } catch (e: Exception) {
             Log.e(tag, "Chyba GPS: ${e.message}")
             handleBtsFallback()
-            releaseWakeLock()
         }
-    }
-
-    private fun releaseWakeLock() {
-        try {
-            if (wakeLock?.isHeld == true) wakeLock?.release()
-        } catch (_: Exception) {}
     }
 
     private fun processGpsLocation(loc: Location) {
@@ -241,14 +231,31 @@ class LocationService : Service() {
     @SuppressLint("MissingPermission")
     private fun handleBtsFallback() {
         val tm = getSystemService(Context.TELEPHONY_SERVICE) as TelephonyManager
-        val cells = try { tm.allCellInfo } catch (e: Exception) {
-            Log.e(tag, "Chyba čtení BTS: ${e.message}")
-            return
-        } ?: return
+        if (Build.VERSION.SDK_INT >= 29) {
+            try {
+                tm.requestCellInfoUpdate(mainExecutor, object : TelephonyManager.CellInfoCallback() {
+                    override fun onCellInfo(cellInfo: MutableList<CellInfo>) {
+                        processCellList(cellInfo)
+                    }
+                    override fun onError(errorCode: Int, detail: Throwable?) {
+                        Log.e(tag, "requestCellInfoUpdate chyba $errorCode, zkouším cache")
+                        processCellList(tm.allCellInfo ?: emptyList())
+                    }
+                })
+                return
+            } catch (e: Exception) {
+                Log.e(tag, "Výjimka requestCellInfoUpdate: ${e.message}")
+            }
+        }
+        processCellList(tm.allCellInfo ?: emptyList())
+    }
+
+    private fun processCellList(cells: List<CellInfo>) {
+        Log.d(tag, "Nalezeno celkem ${cells.size} buněk v modemu")
+        val sorted = cells.sortedByDescending { it.isRegistered }
 
         var cellKey: String? = null
-        for (info in cells) {
-            if (!info.isRegistered) continue
+        for (info in sorted) {
             when (info) {
                 is CellInfoLte -> {
                     val id = info.cellIdentity
@@ -290,7 +297,7 @@ class LocationService : Service() {
         }
 
         if (cellKey == null) {
-            Log.d(tag, "Žádná registrovaná BTS buňka nenalezena")
+            Log.d(tag, "Žádná platná BTS buňka ani po aktualizaci")
             return
         }
 
