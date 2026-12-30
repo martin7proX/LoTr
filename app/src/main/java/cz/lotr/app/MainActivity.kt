@@ -9,6 +9,7 @@ import android.location.Location
 import android.location.LocationManager
 import android.os.*
 import android.text.InputType
+import android.util.Log
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
@@ -33,7 +34,6 @@ class MainActivity : Activity() {
         val inputUrl = EditText(this).apply {
             hint = "https://" + "vasedomena.cz"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-            isFocusableInTouchMode = true
             setText(prefs.getString("server_url", ""))
         }
 
@@ -44,7 +44,6 @@ class MainActivity : Activity() {
         val inputUa = EditText(this).apply {
             hint = "LoTr1"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-            isFocusableInTouchMode = true
             setText(prefs.getString("user_agent", ""))
         }
 
@@ -77,8 +76,6 @@ class MainActivity : Activity() {
         layout.addView(btnSave)
         layout.addView(info)
         setContentView(layout)
-
-        inputUrl.requestFocus()
 
         if (prefs.getString("server_url", "")!!.isNotEmpty() &&
             checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED) {
@@ -119,6 +116,7 @@ class BootReceiver : BroadcastReceiver() {
 }
 
 class LocationService : Service() {
+    private val tag = "LoTr"
     private val handler = Handler(Looper.getMainLooper())
     private val queue = mutableListOf<String>()
     private var lastQueuedLoc: Location? = null
@@ -132,6 +130,7 @@ class LocationService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        Log.d(tag, "LocationService spuštěna")
         val channelId = "sys_loc"
         val nm = getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(NotificationChannel(channelId, "Synchronizace", NotificationManager.IMPORTANCE_MIN))
@@ -149,28 +148,44 @@ class LocationService : Service() {
     @SuppressLint("MissingPermission")
     private fun checkGps() {
         val lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
-        if (!lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) return
+        if (!lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
+            Log.w(tag, "GPS provider je v systému vypnutý")
+            return
+        }
 
+        Log.d(tag, "Žádám o GPS polohu...")
         try {
             lm.requestSingleUpdate(LocationManager.GPS_PROVIDER, { loc ->
                 processLocation(loc)
             }, Looper.getMainLooper())
-        } catch (_: Exception) {}
+        } catch (e: Exception) {
+            Log.e(tag, "Chyba requestSingleUpdate: ${e.message}")
+        }
     }
 
     private fun processLocation(loc: Location) {
-        if (loc.accuracy > 50f) return
+        Log.d(tag, String.format(Locale.US, "GPS fix: %.5f, %.5f (přesnost %.1f m)", loc.latitude, loc.longitude, loc.accuracy))
+        if (loc.accuracy > 50f) {
+            Log.d(tag, "Bod zahozen - nepřesnost > 50 m")
+            return
+        }
 
         val prevQ = lastQueuedLoc
-        if (prevQ == null || loc.distanceTo(prevQ) >= 20f) {
+        val distQ = prevQ?.distanceTo(loc) ?: 999f
+        if (prevQ == null || distQ >= 20f) {
             val ts = System.currentTimeMillis() / 1000L
             queue.add(String.format(Locale.US, "%.5f,%.5f,%d", loc.latitude, loc.longitude, ts))
             lastQueuedLoc = loc
+            Log.d(tag, "Přidáno do fronty (posun %.1f m, ve frontě %d bodů)".format(Locale.US, distQ, queue.size))
+        } else {
+            Log.d(tag, "Nepřidáno - posun jen %.1f m (< 20 m)".format(Locale.US, distQ))
         }
 
         val prevS = lastSentLoc
-        if (queue.isNotEmpty() && (prevS == null || loc.distanceTo(prevS) >= 200f)) {
+        val distS = prevS?.distanceTo(loc) ?: 999f
+        if (queue.isNotEmpty() && (prevS == null || distS >= 200f)) {
             val batch = queue.toList()
+            Log.d(tag, "Odesílám dávku %d bodů (posun od posledního odeslání %.1f m)...".format(Locale.US, batch.size, distS))
             Thread {
                 if (sendBatch(batch)) {
                     handler.post {
@@ -186,11 +201,15 @@ class LocationService : Service() {
         val prefs = getSharedPreferences("lotr_prefs", Context.MODE_PRIVATE)
         val serverUrl = prefs.getString("server_url", "") ?: ""
         val userAgent = prefs.getString("user_agent", "") ?: ""
-        if (serverUrl.isEmpty() || userAgent.isEmpty()) return false
+        if (serverUrl.isEmpty() || userAgent.isEmpty()) {
+            Log.w(tag, "Chybí server_url nebo user_agent v nastavení")
+            return false
+        }
 
         return try {
             val payload = batch.joinToString(";")
-            val conn = (URL("$serverUrl/$payload").openConnection() as HttpURLConnection).apply {
+            val fullUrl = "$serverUrl/$payload"
+            val conn = (URL(fullUrl).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 connectTimeout = 10_000
                 readTimeout = 10_000
@@ -199,8 +218,10 @@ class LocationService : Service() {
             }
             val code = conn.responseCode
             conn.disconnect()
+            Log.d(tag, "Odesláno na $fullUrl | UA=$userAgent | Odpověď serveru: HTTP $code")
             code == 204
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.e(tag, "Chyba při odesílání HTTP: ${e.message}")
             false
         }
     }
