@@ -16,6 +16,7 @@ import android.util.Log
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import java.net.HttpURLConnection
@@ -50,6 +51,27 @@ class MainActivity : Activity() {
             setText(prefs.getString("user_agent", ""))
         }
 
+        fun numField(label: String, key: String, def: String): Pair<TextView, EditText> {
+            val lbl = TextView(this).apply {
+                text = label
+                setPadding(0, 24, 0, 0)
+            }
+            val et = EditText(this).apply {
+                hint = def
+                inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+                setText(prefs.getString(key, def))
+            }
+            return lbl to et
+        }
+
+        val (lblTimeout, inputTimeout) = numField("Timeout GPS fixu (s):", "gps_timeout_s", "30")
+        val (lblAcc, inputAcc) = numField("Max. přesnost GPS (m):", "accuracy_max_m", "65")
+        val (lblQueue, inputQueue) = numField("Min. posun pro zařazení do fronty (m):", "queue_min_dist_m", "20")
+        val (lblSend, inputSend) = numField("Min. posun pro odeslání dávky (m):", "send_min_dist_m", "200")
+        val (lblIdle, inputIdle) = numField("Timeout při stání (min):", "idle_flush_min", "20")
+        val (lblAlarm, inputAlarm) = numField("Interval budíku (s):", "alarm_interval_s", "60")
+        val (lblAgps, inputAgps) = numField("Interval A-GPS (dny):", "agps_interval_d", "5")
+
         val btnSave = Button(this).apply {
             text = "Uložit, povolit GPS/BTS a spustit"
             setOnClickListener {
@@ -62,8 +84,22 @@ class MainActivity : Activity() {
                 prefs.edit()
                     .putString("server_url", url)
                     .putString("user_agent", ua)
+                    .putString("gps_timeout_s", inputTimeout.text.toString().trim().ifEmpty { "30" })
+                    .putString("accuracy_max_m", inputAcc.text.toString().trim().ifEmpty { "65" })
+                    .putString("queue_min_dist_m", inputQueue.text.toString().trim().ifEmpty { "20" })
+                    .putString("send_min_dist_m", inputSend.text.toString().trim().ifEmpty { "200" })
+                    .putString("idle_flush_min", inputIdle.text.toString().trim().ifEmpty { "20" })
+                    .putString("alarm_interval_s", inputAlarm.text.toString().trim().ifEmpty { "60" })
+                    .putString("agps_interval_d", inputAgps.text.toString().trim().ifEmpty { "5" })
                     .apply()
                 requestPermsAndStart()
+            }
+        }
+
+        val btnLogs = Button(this).apply {
+            text = "Zobrazit logy"
+            setOnClickListener {
+                startActivity(Intent(this@MainActivity, LogActivity::class.java))
             }
         }
 
@@ -76,9 +112,27 @@ class MainActivity : Activity() {
         layout.addView(inputUrl)
         layout.addView(lblUa)
         layout.addView(inputUa)
+        layout.addView(lblTimeout)
+        layout.addView(inputTimeout)
+        layout.addView(lblAcc)
+        layout.addView(inputAcc)
+        layout.addView(lblQueue)
+        layout.addView(inputQueue)
+        layout.addView(lblSend)
+        layout.addView(inputSend)
+        layout.addView(lblIdle)
+        layout.addView(inputIdle)
+        layout.addView(lblAlarm)
+        layout.addView(inputAlarm)
+        layout.addView(lblAgps)
+        layout.addView(inputAgps)
         layout.addView(btnSave)
+        layout.addView(btnLogs)
         layout.addView(info)
-        setContentView(layout)
+
+        val scroll = ScrollView(this)
+        scroll.addView(layout)
+        setContentView(scroll)
 
         if (prefs.getString("server_url", "")!!.isNotEmpty() &&
             checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED) {
@@ -130,7 +184,15 @@ class LocationService : Service() {
     private var gotGoodGpsThisCycle = false
     private var wakeLock: PowerManager.WakeLock? = null
 
-    private val idleFlushIntervalMs = 1_200_000L // 20 minut při stání na místě
+    private fun prefInt(key: String, def: Int): Int {
+        val prefs = getSharedPreferences("lotr_prefs", Context.MODE_PRIVATE)
+        return prefs.getString(key, null)?.toIntOrNull() ?: def
+    }
+
+    private fun prefFloat(key: String, def: Float): Float {
+        val prefs = getSharedPreferences("lotr_prefs", Context.MODE_PRIVATE)
+        return prefs.getString(key, null)?.toFloatOrNull() ?: def
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -159,7 +221,8 @@ class LocationService : Service() {
         val pi = PendingIntent.getForegroundService(
             this, 0, intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        val triggerAt = SystemClock.elapsedRealtime() + 60_000L
+        val intervalMs = prefInt("alarm_interval_s", 60) * 1000L
+        val triggerAt = SystemClock.elapsedRealtime() + intervalMs
         try {
             am.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
         } catch (_: Exception) {
@@ -181,17 +244,20 @@ class LocationService : Service() {
             return
         }
 
-        Log.d(tag, "Žádám o GPS polohu (timeout 30s)...")
+        val timeoutS = prefInt("gps_timeout_s", 30)
+        val accMax = prefFloat("accuracy_max_m", 65f)
+
+        Log.d(tag, "Žádám o GPS polohu (timeout ${timeoutS}s)...")
         val listener = object : LocationListener {
             override fun onLocationChanged(loc: Location) {
-                if (loc.accuracy <= 65f) {
+                if (loc.accuracy <= accMax) {
                     lm.removeUpdates(this)
                     if (!gotGoodGpsThisCycle) {
                         gotGoodGpsThisCycle = true
                         processGpsLocation(loc)
                     }
                 } else {
-                    Log.d(tag, String.format(Locale.US, "Čekám na zpřesnění GPS (%.1f m > 65 m)...", loc.accuracy))
+                    Log.d(tag, String.format(Locale.US, "Čekám na zpřesnění GPS (%.1f m > %.0f m)...", loc.accuracy, accMax))
                 }
             }
             @Deprecated("Deprecated in Java")
@@ -205,10 +271,10 @@ class LocationService : Service() {
             handler.postDelayed({
                 if (!gotGoodGpsThisCycle) {
                     lm.removeUpdates(listener)
-                    Log.d(tag, "GPS timeout 30s bez přesného fixu -> zkouším BTS")
+                    Log.d(tag, "GPS timeout ${timeoutS}s bez přesného fixu -> zkouším BTS")
                     handleBtsFallback()
                 }
-            }, 30_000L)
+            }, timeoutS * 1000L)
         } catch (e: Exception) {
             Log.e(tag, "Chyba GPS: ${e.message}")
             handleBtsFallback()
@@ -220,9 +286,13 @@ class LocationService : Service() {
         lastSentCell = null
 
         val nowMs = System.currentTimeMillis()
+        val minQueueDist = prefFloat("queue_min_dist_m", 20f)
+        val minSendDist = prefFloat("send_min_dist_m", 200f)
+        val idleFlushMs = prefInt("idle_flush_min", 20) * 60_000L
+
         val prevQ = lastQueuedLoc
         val distQ = prevQ?.distanceTo(loc) ?: 999f
-        if (prevQ == null || distQ >= 20f) {
+        if (prevQ == null || distQ >= minQueueDist) {
             val ts = nowMs / 1000L
             queue.add(String.format(Locale.US, "%.5f,%.5f,%d", loc.latitude, loc.longitude, ts))
             lastQueuedLoc = loc
@@ -231,9 +301,9 @@ class LocationService : Service() {
 
         val prevS = lastSentLoc
         val distS = prevS?.distanceTo(loc) ?: 999f
-        val idleTimeoutReached = (nowMs - lastSentTimeMs) >= idleFlushIntervalMs
+        val idleTimeoutReached = (nowMs - lastSentTimeMs) >= idleFlushMs
 
-        if (queue.isNotEmpty() && (prevS == null || distS >= 200f || idleTimeoutReached)) {
+        if (queue.isNotEmpty() && (prevS == null || distS >= minSendDist || idleTimeoutReached)) {
             val batch = queue.toList()
             Thread {
                 if (sendBatch(batch) == 204) {
@@ -319,7 +389,8 @@ class LocationService : Service() {
 
     private fun flushQueueIfNeeded() {
         if (queue.isEmpty()) return
-        val idleTimeoutReached = (System.currentTimeMillis() - lastSentTimeMs) >= idleFlushIntervalMs
+        val idleFlushMs = prefInt("idle_flush_min", 20) * 60_000L
+        val idleTimeoutReached = (System.currentTimeMillis() - lastSentTimeMs) >= idleFlushMs
         if (!idleTimeoutReached) return
 
         val batch = queue.toList()
@@ -328,7 +399,7 @@ class LocationService : Service() {
                 handler.post {
                     queue.removeAll(batch)
                     lastSentTimeMs = System.currentTimeMillis()
-                    Log.d(tag, "Zbytková fronta (${batch.size} GPS bodů) doposlána po 20 minutách stání")
+                    Log.d(tag, "Zbytková fronta (${batch.size} GPS bodů) doposlána po timeoutu stání")
                 }
             }
         }.start()
@@ -339,7 +410,8 @@ class LocationService : Service() {
         val prefs = getSharedPreferences("lotr_prefs", Context.MODE_PRIVATE)
         val lastAgps = prefs.getLong("last_agps_update", 0L)
         val now = System.currentTimeMillis()
-        if (now - lastAgps < 432_000_000L) return // 5 dní
+        val agpsIntervalMs = prefInt("agps_interval_d", 5) * 86_400_000L
+        if (now - lastAgps < agpsIntervalMs) return
 
         val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
         val net = cm.activeNetworkInfo
