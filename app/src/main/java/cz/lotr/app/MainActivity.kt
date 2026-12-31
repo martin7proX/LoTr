@@ -8,6 +8,7 @@ import android.content.pm.PackageManager
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
+import android.net.ConnectivityManager
 import android.os.*
 import android.telephony.*
 import android.text.InputType
@@ -124,9 +125,12 @@ class LocationService : Service() {
     private val queue = mutableListOf<String>()
     private var lastQueuedLoc: Location? = null
     private var lastSentLoc: Location? = null
+    private var lastSentTimeMs: Long = 0L
     private var lastSentCell: String? = null
     private var gotGoodGpsThisCycle = false
     private var wakeLock: PowerManager.WakeLock? = null
+
+    private val idleFlushIntervalMs = 1_200_000L // 20 minut při stání na místě
 
     override fun onCreate() {
         super.onCreate()
@@ -165,8 +169,8 @@ class LocationService : Service() {
 
     @SuppressLint("MissingPermission")
     private fun checkLocationOrBts() {
-        wakeLock?.acquire(40_000L) // Prodlouženo pro 30s GPS okno + HTTP odeslání
-        maybeUpdateAgpsOnWifi()    // Automatická obnova satelitních dat na Wi-Fi jednou za 5 dní
+        wakeLock?.acquire(40_000L)
+        maybeUpdateAgpsOnWifi()
 
         val lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
         gotGoodGpsThisCycle = false
@@ -180,7 +184,6 @@ class LocationService : Service() {
         Log.d(tag, "Žádám o GPS polohu (timeout 30s)...")
         val listener = object : LocationListener {
             override fun onLocationChanged(loc: Location) {
-                // Neodpojujeme listener při prvním horším vzorku! Čekáme na přesnější fix (<= 65 m)
                 if (loc.accuracy <= 65f) {
                     lm.removeUpdates(this)
                     if (!gotGoodGpsThisCycle) {
@@ -188,7 +191,7 @@ class LocationService : Service() {
                         processGpsLocation(loc)
                     }
                 } else {
-                    Log.d(tag, String.format(Locale.US, "Čekám na zpřesnění GPS (aktuálně %.1f m > 65 m)...", loc.accuracy))
+                    Log.d(tag, String.format(Locale.US, "Čekám na zpřesnění GPS (%.1f m > 65 m)...", loc.accuracy))
                 }
             }
             @Deprecated("Deprecated in Java")
@@ -212,38 +215,15 @@ class LocationService : Service() {
         }
     }
 
-    @SuppressLint("MissingPermission")
-    private fun maybeUpdateAgpsOnWifi() {
-        val prefs = getSharedPreferences("lotr_prefs", Context.MODE_PRIVATE)
-        val lastAgps = prefs.getLong("last_agps_update", 0L)
-        val now = System.currentTimeMillis()
-        // Obnovit max jednou za 5 dní (5 * 24 * 3600 * 1000 ms)
-        if (now - lastAgps < 432_000_000L) return
-
-        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
-        val net = cm.activeNetworkInfo
-        if (net != null && net.isConnected && net.type == android.net.ConnectivityManager.TYPE_WIFI) {
-            try {
-                val lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
-                val bundle = Bundle()
-                lm.sendExtraCommand(LocationManager.GPS_PROVIDER, "force_xtra_injection", bundle)
-                lm.sendExtraCommand(LocationManager.GPS_PROVIDER, "force_time_injection", bundle)
-                prefs.edit().putLong("last_agps_update", now).apply()
-                Log.d(tag, "A-GPS (XTRA + čas) úspěšně aktualizováno přes Wi-Fi")
-            } catch (e: Exception) {
-                Log.w(tag, "Chyba aktualizace A-GPS: ${e.message}")
-            }
-        }
-    }
-
     private fun processGpsLocation(loc: Location) {
         Log.d(tag, String.format(Locale.US, "GPS fix: %.5f, %.5f (přesnost %.1f m)", loc.latitude, loc.longitude, loc.accuracy))
         lastSentCell = null
 
+        val nowMs = System.currentTimeMillis()
         val prevQ = lastQueuedLoc
         val distQ = prevQ?.distanceTo(loc) ?: 999f
         if (prevQ == null || distQ >= 20f) {
-            val ts = System.currentTimeMillis() / 1000L
+            val ts = nowMs / 1000L
             queue.add(String.format(Locale.US, "%.5f,%.5f,%d", loc.latitude, loc.longitude, ts))
             lastQueuedLoc = loc
             Log.d(tag, "GPS přidáno do fronty (posun %.1f m, ve frontě %d bodů)".format(Locale.US, distQ, queue.size))
@@ -251,13 +231,17 @@ class LocationService : Service() {
 
         val prevS = lastSentLoc
         val distS = prevS?.distanceTo(loc) ?: 999f
-        if (queue.isNotEmpty() && (prevS == null || distS >= 200f)) {
+        val idleTimeoutReached = (nowMs - lastSentTimeMs) >= idleFlushIntervalMs
+
+        if (queue.isNotEmpty() && (prevS == null || distS >= 200f || idleTimeoutReached)) {
             val batch = queue.toList()
             Thread {
                 if (sendBatch(batch) == 204) {
                     handler.post {
                         queue.removeAll(batch)
                         lastSentLoc = loc
+                        lastSentTimeMs = System.currentTimeMillis()
+                        Log.d(tag, "Fronta (${batch.size} GPS bodů) odeslána")
                     }
                 }
             }.start()
@@ -293,10 +277,14 @@ class LocationService : Service() {
         }
 
         Log.d(tag, "Nalezeno ${candidates.size} unikátních BTS buněk: $candidates")
-        if (candidates.isEmpty()) return
+        if (candidates.isEmpty()) {
+            flushQueueIfNeeded()
+            return
+        }
 
         if (candidates[0] == lastSentCell) {
-            Log.d(tag, "BTS nezměněna (${candidates[0]}) -> neodesílám")
+            Log.d(tag, "BTS nezměněna (${candidates[0]}) -> kontroluji frontu")
+            flushQueueIfNeeded()
             return
         }
 
@@ -310,6 +298,7 @@ class LocationService : Service() {
                     handler.post {
                         queue.clear()
                         lastSentCell = candidates[0]
+                        lastSentTimeMs = System.currentTimeMillis()
                         Log.d(tag, "BTS $cellKey úspěšně přeložena a uložena (HTTP 204)")
                     }
                     return@Thread
@@ -322,9 +311,50 @@ class LocationService : Service() {
             }
             handler.post {
                 lastSentCell = candidates[0]
-                Log.w(tag, "Žádnou z ${candidates.size} BTS buněk server nepřeložil -> čekám na změnu buňky")
+                Log.w(tag, "Žádnou z ${candidates.size} BTS buněk server nepřeložil -> kontroluji frontu GPS")
+                flushQueueIfNeeded()
             }
         }.start()
+    }
+
+    private fun flushQueueIfNeeded() {
+        if (queue.isEmpty()) return
+        val idleTimeoutReached = (System.currentTimeMillis() - lastSentTimeMs) >= idleFlushIntervalMs
+        if (!idleTimeoutReached) return
+
+        val batch = queue.toList()
+        Thread {
+            if (sendBatch(batch) == 204) {
+                handler.post {
+                    queue.removeAll(batch)
+                    lastSentTimeMs = System.currentTimeMillis()
+                    Log.d(tag, "Zbytková fronta (${batch.size} GPS bodů) doposlána po 20 minutách stání")
+                }
+            }
+        }.start()
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun maybeUpdateAgpsOnWifi() {
+        val prefs = getSharedPreferences("lotr_prefs", Context.MODE_PRIVATE)
+        val lastAgps = prefs.getLong("last_agps_update", 0L)
+        val now = System.currentTimeMillis()
+        if (now - lastAgps < 432_000_000L) return // 5 dní
+
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val net = cm.activeNetworkInfo
+        if (net != null && net.isConnected && net.type == ConnectivityManager.TYPE_WIFI) {
+            try {
+                val lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
+                val bundle = Bundle()
+                lm.sendExtraCommand(LocationManager.GPS_PROVIDER, "force_xtra_injection", bundle)
+                lm.sendExtraCommand(LocationManager.GPS_PROVIDER, "force_time_injection", bundle)
+                prefs.edit().putLong("last_agps_update", now).apply()
+                Log.d(tag, "A-GPS (XTRA + čas) úspěšně aktualizováno přes Wi-Fi")
+            } catch (e: Exception) {
+                Log.w(tag, "Chyba aktualizace A-GPS: ${e.message}")
+            }
+        }
     }
 
     private fun extractCellKey(info: CellInfo): String? {
