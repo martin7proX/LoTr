@@ -165,7 +165,9 @@ class LocationService : Service() {
 
     @SuppressLint("MissingPermission")
     private fun checkLocationOrBts() {
-        wakeLock?.acquire(25_000L)
+        wakeLock?.acquire(40_000L) // Prodlouženo pro 30s GPS okno + HTTP odeslání
+        maybeUpdateAgpsOnWifi()    // Automatická obnova satelitních dat na Wi-Fi jednou za 5 dní
+
         val lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
         gotGoodGpsThisCycle = false
 
@@ -175,16 +177,18 @@ class LocationService : Service() {
             return
         }
 
-        Log.d(tag, "Žádám o GPS polohu (timeout 15s)...")
+        Log.d(tag, "Žádám o GPS polohu (timeout 30s)...")
         val listener = object : LocationListener {
             override fun onLocationChanged(loc: Location) {
-                lm.removeUpdates(this)
-                if (loc.accuracy <= 50f) {
-                    gotGoodGpsThisCycle = true
-                    processGpsLocation(loc)
+                // Neodpojujeme listener při prvním horším vzorku! Čekáme na přesnější fix (<= 65 m)
+                if (loc.accuracy <= 65f) {
+                    lm.removeUpdates(this)
+                    if (!gotGoodGpsThisCycle) {
+                        gotGoodGpsThisCycle = true
+                        processGpsLocation(loc)
+                    }
                 } else {
-                    Log.d(tag, String.format(Locale.US, "GPS nepřesná (%.1f m > 50 m) -> zkouším BTS", loc.accuracy))
-                    handleBtsFallback()
+                    Log.d(tag, String.format(Locale.US, "Čekám na zpřesnění GPS (aktuálně %.1f m > 65 m)...", loc.accuracy))
                 }
             }
             @Deprecated("Deprecated in Java")
@@ -194,17 +198,41 @@ class LocationService : Service() {
         }
 
         try {
-            lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 0L, 0f, listener, Looper.getMainLooper())
+            lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000L, 0f, listener, Looper.getMainLooper())
             handler.postDelayed({
                 if (!gotGoodGpsThisCycle) {
                     lm.removeUpdates(listener)
-                    Log.d(tag, "GPS timeout 15s bez fixu -> zkouším BTS")
+                    Log.d(tag, "GPS timeout 30s bez přesného fixu -> zkouším BTS")
                     handleBtsFallback()
                 }
-            }, 15_000L)
+            }, 30_000L)
         } catch (e: Exception) {
             Log.e(tag, "Chyba GPS: ${e.message}")
             handleBtsFallback()
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun maybeUpdateAgpsOnWifi() {
+        val prefs = getSharedPreferences("lotr_prefs", Context.MODE_PRIVATE)
+        val lastAgps = prefs.getLong("last_agps_update", 0L)
+        val now = System.currentTimeMillis()
+        // Obnovit max jednou za 5 dní (5 * 24 * 3600 * 1000 ms)
+        if (now - lastAgps < 432_000_000L) return
+
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
+        val net = cm.activeNetworkInfo
+        if (net != null && net.isConnected && net.type == android.net.ConnectivityManager.TYPE_WIFI) {
+            try {
+                val lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
+                val bundle = Bundle()
+                lm.sendExtraCommand(LocationManager.GPS_PROVIDER, "force_xtra_injection", bundle)
+                lm.sendExtraCommand(LocationManager.GPS_PROVIDER, "force_time_injection", bundle)
+                prefs.edit().putLong("last_agps_update", now).apply()
+                Log.d(tag, "A-GPS (XTRA + čas) úspěšně aktualizováno přes Wi-Fi")
+            } catch (e: Exception) {
+                Log.w(tag, "Chyba aktualizace A-GPS: ${e.message}")
+            }
         }
     }
 
