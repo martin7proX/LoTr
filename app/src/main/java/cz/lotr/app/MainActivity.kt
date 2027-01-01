@@ -173,6 +173,7 @@ class BootReceiver : BroadcastReceiver() {
     }
 }
 
+
 class LocationService : Service() {
     private val tag = "LoTr"
     private val handler = Handler(Looper.getMainLooper())
@@ -260,12 +261,14 @@ class LocationService : Service() {
         Log.d(tag, "Žádám o GPS polohu (timeout ${timeoutS}s)...")
 
         gpsListener?.let { lm.removeUpdates(it) }
-        gpsListener = object : LocationListener {
+
+        val listener = object : LocationListener {
             override fun onLocationChanged(loc: Location) {
                 Log.d(tag, "onLocationChanged: provider=${loc.provider} accuracy=${loc.accuracy}")
                 if (loc.accuracy <= accMax) {
                     lm.removeUpdates(this)
-                    timeoutRunnable?.let { handler.removeCallbacks(it) }
+                    val tr = timeoutRunnable
+                    if (tr != null) handler.removeCallbacks(tr)
                     if (!gotGoodGpsThisCycle) {
                         gotGoodGpsThisCycle = true
                         processGpsLocation(loc)
@@ -280,18 +283,20 @@ class LocationService : Service() {
             override fun onProviderEnabled(provider: String) {}
             override fun onProviderDisabled(provider: String) {}
         }
+        gpsListener = listener
 
         try {
-            lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000L, 0f, gpsListener, Looper.getMainLooper())
-            timeoutRunnable = Runnable {
+            lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000L, 0f, listener, Looper.getMainLooper())
+            val runnable = Runnable {
                 if (!gotGoodGpsThisCycle) {
-                    gpsListener?.let { lm.removeUpdates(it) }
+                    lm.removeUpdates(listener)
                     Log.d(tag, "GPS timeout ${timeoutS}s bez přesného fixu -> zkouším BTS")
                     handleBtsFallback()
                 }
                 isChecking = false
             }
-            handler.postDelayed(timeoutRunnable, timeoutS * 1000L)
+            timeoutRunnable = runnable
+            handler.postDelayed(runnable, timeoutS * 1000L)
         } catch (e: Exception) {
             Log.e(tag, "Chyba GPS: ${e.message}")
             handleBtsFallback()
