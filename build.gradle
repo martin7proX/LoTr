@@ -1,23 +1,4 @@
 plugins {
-    id 'com.android.application'
-    id 'org.jetbrains.kotlin.android'
-}
-
-android {
-    namespace 'cz.lotr.app'
-    compileSdk 34
-
-    defaultConfig {
-        applicationId "cz.lotr.app"
-        minSdk 28
-        targetSdk 34
-        versionCode 1
-        versionName "2.1"
-    }
-
-    applicationVariants.all { variant ->
-        variant.outputs.all {
-            outputFileName = "LoTr-${variant.versionName}-${variant.buildType.name}.apk"
-        }
-    }
+    id 'com.android.application' version '8.3.2' apply false
+    id 'org.jetbrains.kotlin.android' version '1.9.23' apply false
 }
