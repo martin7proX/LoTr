@@ -48,7 +48,6 @@ class LogActivity : Activity() {
 
     private fun matchesFilter(line: String, pattern: String): Boolean {
         if (pattern.isEmpty()) return true
-        // Rozdělit pattern podle '*' a zkontrolovat, že všechny části jsou v řádku v pořadí
         val parts = pattern.split("*")
         var pos = 0
         for (part in parts) {
@@ -76,6 +75,8 @@ class LogActivity : Activity() {
         filterInput = EditText(this).apply {
             hint = "Filtr (napr. GPS*fronta, *BTS*)..."
             setSingleLine()
+            isFocusable = true
+            isFocusableInTouchMode = true
             addTextChangedListener(object : TextWatcher {
                 override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
                 override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
@@ -86,17 +87,24 @@ class LogActivity : Activity() {
             })
         }
 
-        scroll = ScrollView(this)
+        scroll = ScrollView(this).apply {
+            isFocusable = false
+            isFocusableInTouchMode = false
+        }
         textView = TextView(this).apply {
             setTextIsSelectable(true)
             textSize = 11f
             typeface = Typeface.MONOSPACE
+            isFocusable = false
+            isFocusableInTouchMode = false
         }
         scroll.addView(textView)
 
         layout.addView(filterInput)
         layout.addView(scroll)
         setContentView(layout)
+
+        filterInput.requestFocus()
 
         try {
             process = Runtime.getRuntime().exec(arrayOf("logcat", "-s", "LoTr"))
