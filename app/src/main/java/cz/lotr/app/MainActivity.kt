@@ -183,6 +183,9 @@ class LocationService : Service() {
     private var lastSentCell: String? = null
     private var gotGoodGpsThisCycle = false
     private var wakeLock: PowerManager.WakeLock? = null
+    private var gpsListener: LocationListener? = null
+    private var timeoutRunnable: Runnable? = null
+    private var isChecking = false
 
     private fun prefInt(key: String, def: Int): Int {
         val prefs = getSharedPreferences("lotr_prefs", Context.MODE_PRIVATE)
@@ -232,7 +235,14 @@ class LocationService : Service() {
 
     @SuppressLint("MissingPermission")
     private fun checkLocationOrBts() {
-        wakeLock?.acquire(40_000L)
+        if (isChecking) {
+            Log.d(tag, "checkLocationOrBts už běží -> přeskakuji")
+            return
+        }
+        isChecking = true
+
+        val timeoutS = prefInt("gps_timeout_s", 30)
+        wakeLock?.acquire(timeoutS * 1000L + 10_000L)
         maybeUpdateAgpsOnWifi()
 
         val lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
@@ -241,21 +251,26 @@ class LocationService : Service() {
         if (!lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
             Log.d(tag, "GPS vypnutá -> zkouším BTS")
             handleBtsFallback()
+            isChecking = false
             return
         }
 
-        val timeoutS = prefInt("gps_timeout_s", 30)
         val accMax = prefFloat("accuracy_max_m", 65f)
 
         Log.d(tag, "Žádám o GPS polohu (timeout ${timeoutS}s)...")
-        val listener = object : LocationListener {
+
+        gpsListener?.let { lm.removeUpdates(it) }
+        gpsListener = object : LocationListener {
             override fun onLocationChanged(loc: Location) {
+                Log.d(tag, "onLocationChanged: provider=${loc.provider} accuracy=${loc.accuracy}")
                 if (loc.accuracy <= accMax) {
                     lm.removeUpdates(this)
+                    timeoutRunnable?.let { handler.removeCallbacks(it) }
                     if (!gotGoodGpsThisCycle) {
                         gotGoodGpsThisCycle = true
                         processGpsLocation(loc)
                     }
+                    isChecking = false
                 } else {
                     Log.d(tag, String.format(Locale.US, "Čekám na zpřesnění GPS (%.1f m > %.0f m)...", loc.accuracy, accMax))
                 }
@@ -267,17 +282,20 @@ class LocationService : Service() {
         }
 
         try {
-            lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000L, 0f, listener, Looper.getMainLooper())
-            handler.postDelayed({
+            lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000L, 0f, gpsListener, Looper.getMainLooper())
+            timeoutRunnable = Runnable {
                 if (!gotGoodGpsThisCycle) {
-                    lm.removeUpdates(listener)
+                    gpsListener?.let { lm.removeUpdates(it) }
                     Log.d(tag, "GPS timeout ${timeoutS}s bez přesného fixu -> zkouším BTS")
                     handleBtsFallback()
                 }
-            }, timeoutS * 1000L)
+                isChecking = false
+            }
+            handler.postDelayed(timeoutRunnable, timeoutS * 1000L)
         } catch (e: Exception) {
             Log.e(tag, "Chyba GPS: ${e.message}")
             handleBtsFallback()
+            isChecking = false
         }
     }
 
